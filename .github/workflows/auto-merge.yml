@@ -41,6 +41,11 @@ on:
         required: false
         type: boolean
         default: false
+      wait-timeout-minutes:
+        description: "How long to wait for the other workflow runs on the PR's head commit to finish. The PR is not merged if any of them is still running then."
+        required: false
+        type: number
+        default: 60
       channel-id:
         description: "Slack channel-id to post notification to"
         required: false
@@ -53,9 +58,12 @@ jobs:
       (inputs.dry-run == true) ||
         (github.event.pull_request.user.login == 'dependabot[bot]')
     runs-on: ubuntu-24.04
+    # The caller must grant these too; actions: read is needed to read the
+    # results of the other workflow runs on the PR.
     permissions:
       pull-requests: write
       contents: write
+      actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -113,6 +121,105 @@ jobs:
           if [ "$should_merge" = "false" ]; then
             echo "Auto-merge skipped: update-type '${UPDATE_TYPE:-unknown}' / category '$category' not both enabled by caller." >> $GITHUB_STEP_SUMMARY
           fi
+      - name: Cancel auto-merge queued for an earlier commit
+        # Auto-merge stays enabled when dependabot pushes a new commit, and GitHub
+        # would then merge it once the required checks pass, whatever the others
+        # say. It is queued again below if every workflow on the new commit passes.
+        if: >
+          inputs.dry-run != true &&
+          github.event.pull_request.user.login == 'dependabot[bot]' &&
+          github.event.action != 'closed'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          if [ "$(gh pr view "$PR_NUMBER" --json autoMergeRequest --jq '.autoMergeRequest != null')" = "true" ]; then
+            gh pr merge --disable-auto "$PR_NUMBER"
+            echo "Cancelled the auto-merge queued for an earlier commit." >> $GITHUB_STEP_SUMMARY
+          fi
+      - name: Wait for the other workflows on the head commit
+        # `gh pr merge --auto` merges at once when the checks still running or
+        # failing are not required ones, and branch protection often requires only
+        # some jobs, or none. So wait for every workflow run on the PR's head commit
+        # and merge only if all of them succeeded. Call this workflow from one
+        # workflow only: two callers on the same commit would wait for each other.
+        if: >
+          steps.decide.outputs.should-merge == 'true' &&
+          github.event.action != 'closed'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          TIMEOUT_MINUTES: ${{ inputs.wait-timeout-minutes }}
+        run: |
+          own_run=$(gh api "repos/$REPO/actions/runs/$RUN_ID")
+          own_workflow=$(jq '.workflow_id' <<<"$own_run")
+          own_created=$(date -d "$(jq -r '.created_at' <<<"$own_run")" +%s)
+          deadline=$(( $(date +%s) + TIMEOUT_MINUTES * 60 ))
+          runs=
+          while :; do
+            # The latest run of every other workflow on the head commit, per event.
+            # Runs of this run's own workflow are left out: this run, or earlier
+            # runs that it replaces.
+            if fetched=$(gh api --paginate "repos/$REPO/actions/runs?head_sha=$HEAD_SHA&per_page=100" --jq '.workflow_runs[]' |
+                jq -s --argjson own "$own_workflow" \
+                  '[.[] | select(.workflow_id != $own)] | group_by([.workflow_id, .event]) | map(max_by(.id))'); then
+              runs=$fetched
+              pending=$(jq -r '[.[] | select(.status != "completed") | .name] | join(", ")' <<<"$runs")
+              # Stop at the first failure. With no runs at all, give the other
+              # workflows of this event a minute and a half to show up.
+              if jq -e 'any(.[]; .status == "completed" and (.conclusion | IN("success", "skipped", "neutral") | not))' <<<"$runs" >/dev/null; then
+                break
+              elif [ -z "$pending" ] && { [ "$(jq 'length' <<<"$runs")" -gt 0 ] || [ $(( $(date +%s) - own_created )) -ge 90 ]; }; then
+                break
+              fi
+              echo "Waiting for: ${pending:-workflow runs to start}"
+            else
+              echo "::warning::Could not list the workflow runs on $HEAD_SHA; trying again."
+            fi
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              break
+            fi
+            sleep 30
+          done
+          if [ -z "$runs" ]; then
+            echo "::error::Not merging: could not list the workflow runs on $HEAD_SHA."
+            exit 1
+          fi
+
+          # Jobs of this run that have finished must have succeeded too, e.g. the
+          # build when validate-jar-maven calls this workflow after it.
+          own_jobs=$(gh api --paginate "repos/$REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100" \
+            --jq '.jobs[] | select(.status == "completed")' | jq -s '.')
+
+          {
+            echo "### Workflows on \`$HEAD_SHA\`"
+            echo
+            echo "| Workflow | Event | Result |"
+            echo "|---|---|---|"
+            jq -r '.[] | "| [\(.name)](\(.html_url)) | \(.event) | \(.conclusion // .status) |"' <<<"$runs"
+            jq -r '.[] | "| [\(.name)](\(.html_url)) (this run) | | \(.conclusion) |"' <<<"$own_jobs"
+          } >> $GITHUB_STEP_SUMMARY
+
+          failed=$(jq -r -s '[.[][] | select(.status == "completed" and (.conclusion | IN("success", "skipped", "neutral") | not)) | "\(.name) (\(.conclusion))"] | join(", ")' \
+            <(echo "$runs") <(echo "$own_jobs"))
+          pending=$(jq -r '[.[] | select(.status != "completed") | "\(.name) (\(.status))"] | join(", ")' <<<"$runs")
+          succeeded=$(jq -s '[.[][] | select(.conclusion == "success")] | length' <(echo "$runs") <(echo "$own_jobs"))
+          if [ -n "$failed" ]; then
+            reason="these did not succeed: $failed"
+          elif [ -n "$pending" ]; then
+            reason="still not finished after $TIMEOUT_MINUTES minutes: $pending"
+          elif [ "$succeeded" -eq 0 ]; then
+            reason="no workflow run on the head commit succeeded, so nothing has verified it"
+          else
+            echo "All $succeeded workflow runs and jobs on $HEAD_SHA succeeded." >> $GITHUB_STEP_SUMMARY
+            exit 0
+          fi
+          echo "::error::Not merging: $reason"
+          echo "**Not merging:** $reason" >> $GITHUB_STEP_SUMMARY
+          exit 1
       - name: Dry-run report
         if: inputs.dry-run == true
         env:
@@ -143,13 +250,21 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REF: ${{ github.event.pull_request.head.ref }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          # --auto defers the merge until all required status checks pass
-          # and the branch is up to date; relies on branch protection being
-          # configured to require checks. Calling it again on rebase (synchronize)
-          # is idempotent — no notification is sent here; that happens on 'closed'.
-          gh pr merge --auto --squash "$REF"
-          echo "Queued auto-merge for $REF" >> $GITHUB_STEP_SUMMARY
+          # Every workflow run on HEAD_SHA has succeeded (previous step), so merge
+          # that commit only. If dependabot has pushed since, the run for the new
+          # commit decides instead.
+          current=$(gh pr view "$PR_NUMBER" --json headRefOid --jq '.headRefOid')
+          if [ "$current" != "$HEAD_SHA" ]; then
+            echo "Not merging: the PR has moved on to $current; its own run decides." >> $GITHUB_STEP_SUMMARY
+            exit 0
+          fi
+          # --auto merges now, or waits if branch protection still blocks the
+          # merge, e.g. when the branch must be up to date.
+          gh pr merge --auto --squash --match-head-commit "$HEAD_SHA" "$PR_NUMBER"
+          echo "Merged, or queued auto-merge for, $REF at $HEAD_SHA" >> $GITHUB_STEP_SUMMARY
 
   post-fail-to-slack-if-fail:
     needs: auto-merge

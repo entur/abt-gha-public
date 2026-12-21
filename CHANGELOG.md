@@ -42,6 +42,7 @@ Changes before v1.36 are not listed; see the git history and tags.
 `gradle/actions/setup-gradle` stays on v5.0.2 (v6 has licensing issues).
 
 ### Fixed
+- **Breaking:** `auto-merge` merged dependabot PRs whose build had failed or was still running. `gh pr merge --auto` merges at once when the checks left are not required ones, and branch protection required only some jobs, or none; a required gate job that is skipped because a job it needs failed also counts as passing. `auto-merge` now waits for every workflow run on the PR's head commit (up to `wait-timeout-minutes`, default 60) and merges that commit only if all of them succeeded. It also cancels an auto-merge queued for an earlier commit when dependabot pushes a new one. **Callers must add `actions: read` to the `permissions:` of the job that calls `auto-merge`**, or the job will not start.
 - `cd`: the changelog Slack message (and approval link) was never posted when a job in the same run had already deployed to the environment, e.g. the descriptor upload. GitHub marks older deployments `inactive` once a newer one succeeds, and only deployments whose latest status was `success` were considered; now any deployment that ever reached `success` counts.
 
 ### Security
